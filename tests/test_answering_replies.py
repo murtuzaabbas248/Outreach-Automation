@@ -152,3 +152,32 @@ def test_expired_gmail_login_is_explained(inbox, client, monkeypatch):
     monkeypatch.setattr(replies, "get_reader", expired)
     r = client.post("/api/replies/drafts", json={"answers": [{"id": inbox[2][0], "body": "Hi"}]})
     assert r.status_code == 400 and "Reconnect Gmail" in r.json()["detail"]
+
+
+def test_reply_from_a_deleted_contact_can_be_answered(inbox, client, provider):
+    _, rows, nids = inbox
+    client.delete(f"/api/contacts/{rows[0]['contact_id']}")
+    ids = save(client, (nids[0], "Hi"))["created"]
+    assert len(ids) == 1
+    approve(client, ids)
+    prepare_and_confirm(client, ids)
+    assert provider.sent[-1]["To"] == rows[0]["to_email"]
+
+
+def test_deleted_contact_who_opted_out_is_not_answered_at_another_address(inbox, client):
+    fake, rows, nids = inbox
+    fake.details["r0"]["reply_to"] = "other@elsewhere.com"
+    client.post("/api/suppression", json={"email": rows[0]["to_email"]})
+    client.delete(f"/api/contacts/{rows[0]['contact_id']}")
+    ids = save(client, (nids[0], "Hi"))["created"]
+    approve(client, ids)
+    assert client.post("/api/send/prepare", json={"ids": ids}).json()["batch"] is None
+
+
+def test_unexpected_error_names_the_problem(inbox, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    monkeypatch.setattr(replies, "create_reply_drafts", lambda a: 1 / 0)
+    r = TestClient(app, raise_server_exceptions=False).post("/api/replies/drafts", json={"answers": []})
+    assert r.status_code == 500 and "ZeroDivisionError" in r.json()["detail"]

@@ -68,8 +68,13 @@ def draft_blockers(conn, draft: dict | None, settings: dict, snapshot_hash: str 
         reasons.append("Recipient is on the suppression / do-not-contact list")
 
     contact = db.row(conn, "SELECT * FROM contacts WHERE id=?", (draft["contact_id"],)) if draft["contact_id"] else None
+    if draft["kind"] == "reply":  # also when the contact was deleted: respect an opt-out of the address you first wrote to
+        n = db.row(conn, "SELECT email FROM notifications WHERE id=?", (draft["notification_id"],))
+        if n and normalize_email(n["email"]) != normalize_email(draft["to_email"]) and is_suppressed(conn, n["email"]):
+            reasons.append("The address you first wrote to is on the suppression / do-not-contact list")
     if contact is None:
-        reasons.append("Contact was removed")
+        if draft["kind"] != "reply":  # someone who wrote to you can be answered without a saved contact
+            reasons.append("Contact was removed")
     else:
         # A reply goes to whoever wrote to you, who may use another address than the contact's.
         is_reply = draft["kind"] == "reply"

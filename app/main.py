@@ -43,6 +43,12 @@ async def _user_error(request: Request, exc: Exception):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
+@app.exception_handler(Exception)
+async def _unexpected_error(request: Request, exc: Exception):
+    """Name the problem in the dashboard instead of a bare 'Request failed (500)'. Details stay in the server log."""
+    return JSONResponse(status_code=500, content={"detail": f"Unexpected error: {type(exc).__name__}. The server log has the details."})
+
+
 # ------------------------------------------------------------------ models
 
 class Ids(BaseModel):

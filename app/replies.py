@@ -394,16 +394,20 @@ def create_reply_drafts(answers: list[dict]) -> dict:
             if old and old["send_status"] in drafts.LOCKED_SEND_STATES:
                 skipped.append({"id": nid, "email": to, "reason": f"Already answered (status: {old['send_status']})"})
                 continue
+            # The contact may have been deleted (or deleted and added again) since the reply arrived.
+            contact = db.row(conn, "SELECT id FROM contacts WHERE id=?", (n["contact_id"],)) or \
+                db.row(conn, "SELECT id FROM contacts WHERE email_norm=?", (normalize_email(n["email"]),))
+            contact_id = contact["id"] if contact else None
             if old:
                 did = old["id"]
-                conn.execute("UPDATE drafts SET to_email=?, subject=?, body=?, content_hash=?, thread_id=?, in_reply_to=?, refs=?, "
+                conn.execute("UPDATE drafts SET contact_id=?, to_email=?, subject=?, body=?, content_hash=?, thread_id=?, in_reply_to=?, refs=?, "
                              "approval_status='pending', approved_hash=NULL, approved_at=NULL, draft_status='edited', updated_at=? "
-                             "WHERE id=?", (to, subject, body, chash, m["thread_id"], mid.group(0), refs, db.now(), did))
+                             "WHERE id=?", (contact_id, to, subject, body, chash, m["thread_id"], mid.group(0), refs, db.now(), did))
             else:
                 did = conn.execute(
                     "INSERT INTO drafts(contact_id, kind, parent_draft_id, notification_id, to_email, website_name, subject, body, "
                     "content_hash, thread_id, in_reply_to, refs, created_at, updated_at) VALUES (?,'reply',?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (n["contact_id"], _original_draft(conn, n["draft_id"]), nid, to, n["website_name"] or "", subject, body, chash,
+                    (contact_id, _original_draft(conn, n["draft_id"]), nid, to, n["website_name"] or "", subject, body, chash,
                      m["thread_id"], mid.group(0), refs, db.now(), db.now())).lastrowid
             drafts.log_approval(conn, did, "edited" if old else "created", chash)
         created.append(did)
