@@ -127,6 +127,7 @@ function modeBanner(mode, testRecipient) {
 // ------------------------------------------------------------------ alerts (replies, bounces, follow-ups due)
 
 const ALERT_LABEL = { reply: ["Reply", "ok"], bounce: ["Bounced", "bad"], followup_due: ["Follow-up due", "warn"] };
+const canAnswer = (x) => x.kind === "reply" && !["queued", "sending", "sent", "uncertain"].includes(x.answer_status);
 let lastAlertId = null;
 try { lastAlertId = Number(localStorage.getItem("lastAlertId")) || null; } catch (_) { /* storage blocked */ }
 
@@ -167,14 +168,122 @@ async function showReply(id) {
       ${r.reply_only && r.reply_only !== r.text ? `<details><summary class="small">Show the full email, including quoted earlier messages</summary>${pre(r.text)}</details>` : ""}` : ""}
     ${r.yours ? `<details ${r.text ? "" : "open"}><summary><b>The email you sent</b> <span class="small muted">${fmtDate(r.yours.sent_at)} · ${esc(r.yours.subject)}</span></summary>${pre(r.yours.body)}</details>` : ""}
     <div class="toolbar" style="margin-top:12px">
-      ${r.gmail_url ? `<a class="btn primary" href="${esc(r.gmail_url)}" target="_blank" rel="noopener noreferrer">Open in Gmail to reply</a>` : ""}
+      ${r.kind === "reply" ? `<button class="btn primary" id="replyHere">${r.answer && r.answer.send_status === "sent" ? "View your answer status" : "Reply"}</button>` : ""}
+      ${r.gmail_url ? `<a class="btn" href="${esc(r.gmail_url)}" target="_blank" rel="noopener noreferrer">Open in Gmail</a>` : ""}
       <button class="btn" onclick="closeModal()">Close</button></div>`;
+  const rh = $("#replyHere");
+  if (rh) rh.onclick = () => composeReplies([r.id]);
   const am = $("#allowTextModal");
   if (am) am.onclick = () => run(async () => {
     if (await connectGmail()) return;
     am.disabled = true; am.textContent = "Waiting for Google…";
     toast("A Google window opened in your browser. Approve read-only access, then click View reply again.");
   });
+  refreshAlerts();
+}
+
+// ---- answer one or many replies without opening Gmail
+
+async function composeReplies(ids) {
+  if (!ids.length) return toast("Select at least one reply first.", true);
+  if (ids.length > MAX_BATCH) return toast(`Select at most ${MAX_BATCH} replies at a time.`, true);
+  closeModal();
+  clearInterval(pollTimer);
+  main.innerHTML = `
+    <button class="btn sm" id="composeBack" style="margin-bottom:12px">&larr; Back to replies</button>
+    <h1>Reply to ${ids.length} message${ids.length === 1 ? "" : "s"}</h1>
+      <p class="lead">Each person gets a separate email in the same conversation. Nothing is sent until you confirm on the next screen.</p>
+    <div class="card">
+      <label for="commonText">Same message for everyone (optional)</label>
+      <textarea id="commonText" placeholder="Thank you for your reply. Could you please share your guest post price and guidelines?"></textarea>
+      <p class="hint">A greeting and your signature are added for each person. You can use {name} and {website}. After applying, change any answer below.</p>
+      <div class="toolbar" style="margin:8px 0 0"><button class="btn" id="applyCommon" disabled>Put this message in all answers</button></div>
+    </div>
+    <div id="composeList">${ids.map((id) => `<div class="card" data-compose="${id}"><p class="muted">Loading the message from Gmail…</p></div>`).join("")}</div>
+    <div id="composeResult"></div>
+    <div class="toolbar compose-bar">
+      <button class="btn primary" id="composeNext" disabled>Review and send</button>
+      <span class="small muted" id="composeCount">Loading…</span></div>`;
+  window.scrollTo(0, 0);
+  const loaded = new Map();
+  const box = (id) => $(`[data-compose="${id}"]`);
+  const filled = () => [...loaded.keys()].filter((id) => $("textarea", box(id)).value.trim());
+  const refresh = () => {
+    if (!$("#composeNext")) return;
+    const n = filled().length;
+    $("#composeNext").disabled = !n;
+    $("#composeCount").textContent = `${n} of ${ids.length} answered. Messages left empty are not sent.`;
+  };
+  const wrap = (r, text) => `${r.greeting}\n\n${text}\n\n${r.signature}`;
+  const leave = () => ![...loaded].some(([id, r]) => $("textarea", box(id)).value !== r.initial) || confirm("Leave without sending? What you typed here will be lost.");
+  $("#composeBack").onclick = () => { if (leave()) route(); };
+  $("#composeList").addEventListener("input", refresh);
+  $("#applyCommon").onclick = () => {
+    const text = $("#commonText").value.trim();
+    if (!text) return toast("Write the message first.", true);
+    const edited = [...loaded].filter(([id, r]) => { const v = $("textarea", box(id)).value; return v.trim() && v !== r.applied; });
+    if (edited.length && !confirm(`Replace the ${edited.length} answer(s) you already wrote?`)) return;
+    loaded.forEach((r, id) => {
+      const name = (r.contact_name || "").trim().split(/\s+/)[0] || "there";
+      r.applied = wrap(r, text.replace(/\{name\}/gi, () => name).replace(/\{website\}/gi, () => r.website_name || "your website"));
+      $("textarea", box(id)).value = r.applied;
+    });
+    refresh();
+    toast(`Added to ${loaded.size} answer(s). Check them below.`);
+  };
+  $("#composeNext").onclick = () => run(async () => {
+    const btn = $("#composeNext");
+    btn.disabled = true;
+    try {
+      const answers = filled().map((id) => ({ id, body: $("textarea", box(id)).value }));
+      const saved = await api("/api/replies/drafts", { method: "POST", body: { answers } });
+      const problems = saved.skipped.map((s) => `${s.email || "#" + s.id}: ${s.reason}`);
+      let batch = null;
+      if (saved.created.length) {
+        const ok = await api("/api/drafts/approve", { method: "POST", body: { ids: saved.created } });
+        ok.refused.forEach((x) => problems.push(x.reason));
+        if (ok.approved.length) batch = await api("/api/send/prepare", { method: "POST", body: { ids: ok.approved } });
+        if (batch && !batch.batch) batch.excluded.forEach((x) => problems.push(`${x.to_email}: ${x.reasons.join("; ")}`));
+      }
+      $("#composeResult").innerHTML = problems.length ? `<div class="banner warn"><b>Not included:</b>
+        <ul class="small">${problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul></div>` : "";
+      if (batch && batch.batch) showConfirmation(batch, { onCancel: () => {}, onSent: () => { location.hash = "#queue"; } });
+      else toast("Nothing can be sent. See the reasons above the button.", true);
+    } finally { refresh(); }
+  });
+
+  await Promise.all(ids.map(async (id) => {
+    const r = await api(`/api/notifications/${id}/message`).catch((e) => ({ error: e.message }));
+    const el = box(id);
+    if (!el) return;  // left the page meanwhile
+    if (r.error) { el.innerHTML = `<div class="banner bad" style="margin:0">${esc(r.error)}</div>`; return; }
+    const a = r.answer;
+    const head = `<div class="meta-row"><b>${esc(r.website_name || r.email)}</b> <span class="small muted">${esc(r.from)} · ${fmtDate(r.received_at)}</span></div>
+      <div class="meta-row"><b>Subject:</b> ${esc(r.subject)}</div>
+      ${r.message ? `<div class="banner warn">${esc(r.message)}</div>` : ""}
+      ${r.text ? `<div class="preview reply-text">${esc(r.reply_only || r.text)}</div>` : ""}
+      ${r.yours ? `<details class="small"><summary>The email you sent</summary><div class="preview">${esc(r.yours.body)}</div></details>` : ""}`;
+    if (a && ["queued", "sending", "sent", "uncertain"].includes(a.send_status)) {
+      el.innerHTML = `${head}<div class="banner ok" style="margin:10px 0 0">You already answered this message ${fmtDate(a.sent_at)} (${esc(a.send_status)}).</div>`;
+      return;
+    }
+    r.initial = a ? a.body : "";
+    el.innerHTML = `${head}<div class="field" style="margin:10px 0 0"><label for="answer${id}">Your answer</label>
+      <textarea id="answer${id}" class="answer"></textarea></div>
+      <button class="btn sm" style="margin-top:6px" data-greet>Add greeting and signature</button>`;
+    $("textarea", el).value = r.initial;
+    $("[data-greet]", el).onclick = () => {
+      const t = $("textarea", el);
+      if (t.value.includes(r.signature)) return toast("The signature is already there.");
+      t.value = wrap(r, t.value.trim());
+      const at = r.greeting.length + 2;
+      t.focus(); t.setSelectionRange(at, at);
+      refresh();
+    };
+    loaded.set(id, r);
+  }));
+  if ($("#applyCommon")) $("#applyCommon").disabled = !loaded.size;
+  refresh();
   refreshAlerts();
 }
 
@@ -214,12 +323,18 @@ async function alertsSection() {
         ${"Notification" in window ? `<button class="btn sm" id="desktopNotify">${Notification.permission === "granted" ? "Browser pop-ups are on" : "Turn on browser pop-ups"}</button>` : ""}
       </div>
     </div>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Type</th><th>Website / contact</th><th>From</th><th>Subject and preview</th><th>When</th><th>What the app did</th><th></th></tr></thead>
+    <div class="toolbar">
+      <button class="btn primary" id="replySelected" disabled>Reply to selected</button>
+      <button class="btn" id="pickUnanswered">Select all unanswered replies</button>
+      <span class="small muted" id="replyCount">0 selected (max ${MAX_BATCH})</span>
+    </div>
+    <div class="table-wrap"><table id="alertsTable">
+      <thead><tr><th><input type="checkbox" id="alertAll" aria-label="Select all unanswered replies"></th><th>Type</th><th>Website / contact</th><th>From</th><th>Subject and preview</th><th>When</th><th>What the app did</th><th></th></tr></thead>
       <tbody>${n.items.length ? n.items.map((x) => {
         const [label, cls] = ALERT_LABEL[x.kind] || [x.kind, ""];
         return `<tr class="alert-row ${x.read_at ? "" : "unread"}">
-          <td><span class="pill ${cls}">${esc(label)}</span>${x.read_at ? "" : ` <b class="small">new</b>`}</td>
+          <td>${x.kind === "reply" ? `<input type="checkbox" class="alert-check" value="${x.id}" aria-label="Select reply from ${esc(x.from_addr)}" ${canAnswer(x) ? "" : "disabled"}>` : ""}</td>
+          <td><span class="pill ${cls}">${esc(label)}</span>${x.answered_at ? `<br><span class="pill blue" title="${fmtDate(x.answered_at)}">You replied</span>` : ""}${x.read_at ? "" : ` <b class="small">new</b>`}</td>
           <td class="wrap"><b>${esc(x.website_name || "")}</b><br><span class="small">${esc(x.email)}</span></td>
           <td class="small wrap">${esc(x.from_addr || "")}</td>
           <td class="wrap"><b>${esc(x.subject || "")}</b>${x.snippet ? `<br><span class="small muted">${esc(x.snippet)}</span>` : ""}</td>
@@ -228,10 +343,28 @@ async function alertsSection() {
           <td>${x.kind === "followup_due" ? `<button class="btn sm" data-goto-drafts>Review</button>` : `<button class="btn sm primary" data-viewreply="${x.id}">View ${x.kind === "bounce" ? "bounce" : "reply"}</button>
             <a class="btn sm" href="https://mail.google.com/mail/u/0/#all/${encodeURIComponent(x.key)}" target="_blank" rel="noopener noreferrer">Open in Gmail</a>`}
             ${x.read_at ? "" : `<button class="btn sm" data-read="${x.id}">Mark read</button>`}</td></tr>`;
-      }).join("") : emptyRow(7, n.ready ? "No replies, bounces or due follow-ups yet." : "No alerts yet. Turn on reply checking above.")}</tbody>
+      }).join("") : emptyRow(8, n.ready ? "No replies, bounces or due follow-ups yet." : "No alerts yet. Turn on reply checking above.")}</tbody>
     </table></div>`;
 
   const wire = () => {
+  const checks = $$("input.alert-check").filter((c) => !c.disabled);
+  const count = () => {
+    const k = checks.filter((c) => c.checked).length;
+    $("#replySelected").disabled = !k;
+    $("#replyCount").textContent = `${k} selected (max ${MAX_BATCH})`;
+    $("#alertAll").checked = k > 0 && k === checks.length;
+  };
+  const pick = (on) => {
+    checks.forEach((c, i) => (c.checked = on && i < MAX_BATCH));
+    count();
+    if (on && !checks.length) toast("There are no unanswered replies.");
+    if (on && checks.length > MAX_BATCH) toast(`Selected the newest ${MAX_BATCH} of ${checks.length}. Answer the rest afterwards.`);
+  };
+  checks.forEach((c) => (c.onchange = count));
+  $("#alertAll").onchange = (e) => pick(e.target.checked);
+  $("#pickUnanswered").onclick = () => pick(true);
+  $("#replySelected").onclick = () => composeReplies(checks.filter((c) => c.checked).map((c) => Number(c.value)));
+  count();
   $$("[data-goto-drafts]").forEach((b) => (b.onclick = () => { const t = $("#fdrafts"); if (t) t.scrollIntoView({ behavior: "smooth" }); }));
   const ck = $("#checkNow");
   if (ck) ck.onclick = () => run(async () => {
@@ -1132,10 +1265,10 @@ pages.review = async () => {
 // ------------------------------------------------------------------ 7. queue
 
 pages.queue = async () => {
-  const [initial, followups, batches, stats] = await Promise.all([
-    api("/api/drafts?kind=initial"), api("/api/drafts?kind=followup"), api("/api/send/batches"), api("/api/stats")]);
+  const [initial, followups, answers, batches, stats] = await Promise.all([
+    api("/api/drafts?kind=initial"), api("/api/drafts?kind=followup"), api("/api/drafts?kind=reply"), api("/api/send/batches"), api("/api/stats")]);
   const now = new Date().toISOString();
-  const ready = [...initial, ...followups].filter((d) => d.approval_valid && ["not_sent", "failed"].includes(d.send_status));
+  const ready = [...initial, ...followups, ...answers].filter((d) => d.approval_valid && ["not_sent", "failed"].includes(d.send_status));
   const active = batches.find((b) => ["sending", "awaiting_confirmation"].includes(b.status));
   main.innerHTML = `
     <h1>Sending queue</h1>
@@ -1153,7 +1286,7 @@ pages.queue = async () => {
         return `<tr>
           <td><input type="checkbox" class="row-check" value="${d.id}" ${notDue ? "disabled" : ""}></td>
           <td class="wrap">${esc(d.website_name)}</td><td class="wrap">${esc(d.to_email)}</td><td class="wrap">${esc(d.subject)}</td>
-          <td>${d.kind === "followup" ? pill("edited", "follow-up") : "initial"}${notDue ? `<br><span class="small muted">due ${fmtDate(d.due_at)}</span>` : ""}</td>
+          <td>${d.kind === "followup" ? pill("edited", "follow-up") : d.kind === "reply" ? pill("edited", "reply") : "initial"}${notDue ? `<br><span class="small muted">due ${fmtDate(d.due_at)}</span>` : ""}</td>
           <td>${pill("approved")} ${d.send_status === "failed" ? pill("failed", "previous attempt failed") : ""}</td>
         </tr>`;
       }).join("") : emptyRow(6, "No approved drafts waiting. Approve drafts on the Review page first.")}</tbody></table></div>
@@ -1183,7 +1316,7 @@ pages.queue = async () => {
   if (active) renderActive(active.id);
 };
 
-function showConfirmation(r) {
+function showConfirmation(r, { onCancel = route, onSent = route } = {}) {
   const b = r.batch;
   openModal(`Final confirmation: batch #${b.id}`, `
     ${modeBanner(b.mode, b.test_recipient)}
@@ -1209,14 +1342,14 @@ function showConfirmation(r) {
     await api(`/api/send/batches/${b.id}/cancel`, { method: "POST" });
     closeModal();
     toast("Batch cancelled. Nothing was sent.");
-    route();
+    onCancel();
   });
   $("#confirmSend").onclick = () => run(async () => {
     $("#confirmSend").disabled = true;
     await api("/api/send/confirm", { method: "POST", body: { batch_id: b.id, token: b.token, confirm_text: $("#confirmText").value } });
     closeModal();
     toast("Sending started.");
-    route();
+    onSent();
   });
 }
 
@@ -1272,7 +1405,7 @@ pages.history = async () => {
         <td class="small">${fmtDate(l.created_at)}</td>
         <td class="wrap">${esc(l.recipient)}${l.actual_recipient.toLowerCase() !== l.recipient.toLowerCase() ? `<br><span class="small muted">delivered to ${esc(l.actual_recipient)}</span>` : ""}</td>
         <td class="wrap">${esc(l.subject)}</td>
-        <td>${esc(l.mode.replace("_", " "))}${l.kind === "followup" ? "<br><span class='small muted'>follow-up</span>" : ""}</td>
+        <td>${esc(l.mode.replace("_", " "))}${l.kind === "followup" ? "<br><span class='small muted'>follow-up</span>" : l.kind === "reply" ? "<br><span class='small muted'>reply</span>" : ""}</td>
         <td>${pill(l.result)}${l.resolved ? `<br><span class="small muted">marked ${esc(l.resolved.replace("_", " "))}</span>` : ""}</td>
         <td class="wrap small">${esc(l.provider_response)}</td>
         <td>${l.result === "uncertain" && !l.resolved ? `<div class="actions">

@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS contacts (
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
-    kind TEXT NOT NULL DEFAULT 'initial',          -- initial | followup
+    kind TEXT NOT NULL DEFAULT 'initial',          -- initial | followup | reply
     parent_draft_id INTEGER REFERENCES drafts(id),
     to_email TEXT NOT NULL,
     website_name TEXT NOT NULL DEFAULT '',
@@ -328,6 +328,12 @@ def init_db() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(notifications)")}
         if "body" not in cols:
             conn.execute("ALTER TABLE notifications ADD COLUMN body TEXT NOT NULL DEFAULT ''")  # reply text, fetched on demand
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(drafts)")}
+        for col, ddl in (("notification_id", "INTEGER"),            # kind='reply': the received message being answered
+                         ("thread_id", "TEXT NOT NULL DEFAULT ''"),  # Gmail thread the answer belongs to
+                         ("in_reply_to", "TEXT NOT NULL DEFAULT ''"), ("refs", "TEXT NOT NULL DEFAULT ''")):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE drafts ADD COLUMN {col} {ddl}")
         for key, value in config.DEFAULTS.items():
             conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
         # A crash mid-send leaves items in 'sending'. We cannot know whether the

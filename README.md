@@ -69,7 +69,7 @@ Locally, the app only listens on your own computer (127.0.0.1) and needs no pass
 | 5 | **Review & approve** | Preview, edit, approve, reject or delete. Editing an approved draft removes its approval. |
 | 6 | **Sending queue** | Select approved drafts → **Prepare batch** → check the confirmation screen (count, recipients, subjects, full messages) → type `SEND` → start. **Cancel sending** stops anything not yet sent. |
 | 7 | **Sent history** | Every attempt with timestamp, recipient, subject, provider response and result. |
-| 8 | **Follow-ups & replies** | Follow-ups are optional and off by default. One per email, each needs its own approval. With Gmail connected, the app also detects replies and bounces (bell icon): a reply marks the contact *Replied* and cancels its follow-up, a bounce marks it *Bounced*. Nothing in Gmail is sent, deleted or changed. |
+| 8 | **Follow-ups & replies** | Follow-ups are optional and off by default. One per email, each needs its own approval. With Gmail connected, the app also detects replies and bounces (bell icon): a reply marks the contact *Replied* and cancels its follow-up, a bounce marks it *Bounced*. Checking never sends, deletes or changes anything in Gmail. To answer without opening Gmail, tick one or more replies → **Reply to selected**, write one message for everyone or a separate one each, then confirm with `SEND`. Answers stay in the same conversation. |
 
 ### Contact file columns
 

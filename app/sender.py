@@ -71,11 +71,15 @@ def draft_blockers(conn, draft: dict | None, settings: dict, snapshot_hash: str 
     if contact is None:
         reasons.append("Contact was removed")
     else:
-        if normalize_email(contact["email"]) != normalize_email(draft["to_email"]):
+        # A reply goes to whoever wrote to you, who may use another address than the contact's.
+        is_reply = draft["kind"] == "reply"
+        if is_reply and is_suppressed(conn, contact["email"]):
+            reasons.append("Contact is on the suppression / do-not-contact list")
+        if not is_reply and normalize_email(contact["email"]) != normalize_email(draft["to_email"]):
             reasons.append("Contact email changed since the draft was created")
-        if not contact["email_verified"]:
+        if not is_reply and not contact["email_verified"]:
             reasons.append("Email source is not marked as verified")
-        if contact["outreach_status"] in BLOCKED_CONTACT_STATUSES:
+        if contact["outreach_status"] in BLOCKED_CONTACT_STATUSES and not (is_reply and contact["outreach_status"] == "bounced"):
             reasons.append(f"Contact status is '{contact['outreach_status']}'")
 
     if draft["kind"] == "initial":
@@ -85,6 +89,10 @@ def draft_blockers(conn, draft: dict | None, settings: dict, snapshot_hash: str 
             other = website_already_contacted(conn, contact)
             if other:
                 reasons.append(f"This website was already contacted at {other} (duplicate prevention)")
+    elif draft["kind"] == "reply":
+        if conn.execute("SELECT 1 FROM drafts WHERE kind='reply' AND notification_id=? AND id!=? "
+                        "AND send_status IN ('queued','sending','sent','uncertain')", (draft["notification_id"], draft["id"])).fetchone():
+            reasons.append("This message was already answered")
     else:
         if settings.get("followups_enabled") != "true":
             reasons.append("Follow-ups are disabled in Settings")
@@ -312,11 +320,14 @@ def _run_batch(batch_id: int) -> None:
             to = settings["test_recipient"]
             subject = f"[TEST] {subject}"
             body = f"--- TEST MODE: in live mode this email would go to {draft['to_email']} ---\n\n{body}"
-        msg = providers.build_message(settings.get("sender_name", ""), settings.get("sender_email", ""), to, subject, body)
+        msg = providers.build_message(settings.get("sender_name", ""), settings.get("sender_email", ""), to, subject, body,
+                                      *((draft["in_reply_to"], draft["refs"]) if batch["mode"] != "test" else ()))
+        # Test copies go to your own inbox, so they must not join the real conversation.
+        thread = {"thread_id": draft["thread_id"]} if draft["thread_id"] and batch["mode"] != "test" else {}
 
         outcome, response, stop_reason = "sent", "", ""
         try:
-            response = provider.send(msg)
+            response = provider.send(msg, **thread)
         except providers.SendRejected as exc:
             outcome, response = "failed", str(exc)
         except (providers.AuthExpired, providers.LimitReached) as exc:

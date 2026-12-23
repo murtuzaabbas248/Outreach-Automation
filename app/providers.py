@@ -11,6 +11,7 @@ import smtplib
 import socket
 import uuid
 from email.message import EmailMessage
+from email.policy import default as default_policy
 from email.utils import formataddr, make_msgid
 
 from . import config
@@ -36,13 +37,18 @@ class LimitReached(ProviderError):
     pass
 
 
-def build_message(sender_name: str, sender_email: str, to: str, subject: str, body: str) -> EmailMessage:
-    msg = EmailMessage()
+def build_message(sender_name: str, sender_email: str, to: str, subject: str, body: str,
+                  in_reply_to: str = "", references: str = "") -> EmailMessage:
+    # Replies need long lines: Python would otherwise mangle long message ids (Outlook's) while folding headers.
+    msg = EmailMessage(policy=default_policy.clone(max_line_length=990)) if in_reply_to else EmailMessage()
     msg["From"] = formataddr((sender_name, sender_email)) if sender_email else sender_name
     msg["To"] = to  # exactly one recipient per message, never CC/BCC lists
     msg["Subject"] = subject
     domain = sender_email.split("@")[-1] if "@" in sender_email else "localhost"
     msg["Message-ID"] = make_msgid(domain=domain)
+    if in_reply_to:  # keeps the answer in the same conversation in the recipient's mailbox
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = references or in_reply_to
     msg.set_content(body)
     return msg
 
@@ -54,7 +60,7 @@ class DryRunProvider:
     def check_ready(self) -> None:
         return None
 
-    def send(self, msg: EmailMessage) -> str:
+    def send(self, msg: EmailMessage, thread_id: str = "") -> str:
         return f"dryrun-{uuid.uuid4().hex[:12]}"
 
 
@@ -90,17 +96,19 @@ class GmailProvider:
     def check_ready(self) -> None:
         self._credentials()
 
-    def send(self, msg: EmailMessage) -> str:
+    def send(self, msg: EmailMessage, thread_id: str = "") -> str:
         from googleapiclient.discovery import build
         from googleapiclient.errors import HttpError
 
         creds = self._credentials()  # raises AuthExpired before anything is sent
         if self._service is None:
             self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
-        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        payload = {"raw": base64.urlsafe_b64encode(msg.as_bytes()).decode()}
+        if thread_id:
+            payload["threadId"] = thread_id
         try:
             # num_retries=0: never let the client library retry a send on its own.
-            result = self._service.users().messages().send(userId="me", body={"raw": raw}).execute(num_retries=0)
+            result = self._service.users().messages().send(userId="me", body=payload).execute(num_retries=0)
         except HttpError as exc:
             status = getattr(exc.resp, "status", 0)
             text = str(exc).lower()
@@ -125,7 +133,7 @@ class SmtpProvider:
         if not (config.SMTP_HOST and config.SMTP_USERNAME and config.SMTP_PASSWORD):
             raise AuthExpired("SMTP is not configured. Set SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD in your .env file.")
 
-    def send(self, msg: EmailMessage) -> str:
+    def send(self, msg: EmailMessage, thread_id: str = "") -> str:  # threading comes from the headers
         self.check_ready()
         # Connection and login happen before any message data is transmitted,
         # so failures here mean the email was definitely not sent.

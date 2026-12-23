@@ -16,16 +16,18 @@ class FakeProvider:
 
     def __init__(self):
         self.sent = []
+        self.threads = []  # Gmail thread id per sent message ('' = new conversation)
         self.script = []  # list of exceptions (or None for success), consumed in order
 
     def check_ready(self):
         return None
 
-    def send(self, msg):
+    def send(self, msg, thread_id=""):
         outcome = self.script.pop(0) if self.script else None
         if outcome is not None:
             raise outcome
         self.sent.append(msg)
+        self.threads.append(thread_id)
         return f"fake-{len(self.sent)}"
 
 

@@ -717,6 +717,21 @@ def notification_message(notification_id: int):
         raise HTTPException(404, str(exc))
 
 
+class AnswerIn(BaseModel):
+    id: int
+    body: str = Field(max_length=50_000)
+
+
+class AnswersIn(BaseModel):
+    answers: list[AnswerIn]
+
+
+@app.post("/api/replies/drafts")
+def reply_drafts(body: AnswersIn):
+    """Save answers to received replies as unapproved drafts. Sends nothing."""
+    return replies.create_reply_drafts([a.model_dump() for a in body.answers])
+
+
 @app.post("/api/notifications/read")
 def notifications_read(body: NotificationIds):
     return {"marked": replies.mark_read(body.ids)}
